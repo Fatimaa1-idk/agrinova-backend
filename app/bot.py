@@ -32,12 +32,10 @@ TOOLS = [
                     },
                     "categorie": {
                         "type": "string",
-                        "enum": ["Légumes", "Fruits", "Céréales", "Légumineuses"],
-                        "description": "Filtrer par catégorie",
+                        "description": "Filtrer par catégorie. Valeurs acceptées : Légumes, Fruits, Céréales, Légumineuses. Ne pas remplir pour chercher dans toutes les catégories.",
                     },
                     "prix_max": {
-                        "type": "number",
-                        "description": "Prix maximum en FCFA par unité",
+                        "description": "Prix maximum en FCFA par unité (ex: 500, 1000). Omettre si pas de limite de prix.",
                     },
                     "localisation": {
                         "type": "string",
@@ -129,7 +127,7 @@ def _construire_contexte(user: Utilisateur, db: Session) -> str:
             .all()
         )
         nb_dispo = sum(1 for p in produits if p.est_disponible)
-        stock_total = sum(p.quantite_disponible for p in produits)
+        stock_total = sum((p.quantite_disponible or 0) for p in produits)
 
         if produits:
             by_cat: dict[str, list] = {}
@@ -149,7 +147,7 @@ def _construire_contexte(user: Utilisateur, db: Session) -> str:
                         f" | publié le {_date_fr(p.date_publication)}"
                     )
 
-            low_stock = [p for p in produits if p.est_disponible and p.quantite_disponible <= 5]
+            low_stock = [p for p in produits if p.est_disponible and (p.quantite_disponible or 0) <= 5]
             if low_stock:
                 prod_lines.append(
                     "\n⚠️ ALERTE STOCK BAS (≤5 unités): "
@@ -167,7 +165,7 @@ def _construire_contexte(user: Utilisateur, db: Session) -> str:
             .all()
         )
         if commandes:
-            total_revenus = sum(c.montant_total for c in commandes)
+            total_revenus = sum((c.montant_total or 0) for c in commandes)
             by_statut: dict[str, int] = {}
             for c in commandes:
                 by_statut[c.statut] = by_statut.get(c.statut, 0) + 1
@@ -181,7 +179,7 @@ def _construire_contexte(user: Utilisateur, db: Session) -> str:
             top_rev = sorted(prod_revenus.items(), key=lambda x: x[1], reverse=True)[:5]
 
             debut_mois = now.replace(day=1, hour=0, minute=0, second=0)
-            rev_mois = sum(c.montant_total for c in commandes if c.date_commande and c.date_commande >= debut_mois)
+            rev_mois = sum((c.montant_total or 0) for c in commandes if c.date_commande and c.date_commande >= debut_mois)
             cmd_mois = sum(1 for c in commandes if c.date_commande and c.date_commande >= debut_mois)
 
             cmd_lines = [
@@ -231,12 +229,12 @@ def _construire_contexte(user: Utilisateur, db: Session) -> str:
             .all()
         )
         if commandes:
-            total_depenses = sum(c.montant_total for c in commandes)
+            total_depenses = sum((c.montant_total or 0) for c in commandes)
             by_statut: dict[str, int] = {}
             for c in commandes:
                 by_statut[c.statut] = by_statut.get(c.statut, 0) + 1
             debut_mois = now.replace(day=1, hour=0, minute=0, second=0)
-            dep_mois = sum(c.montant_total for c in commandes if c.date_commande and c.date_commande >= debut_mois)
+            dep_mois = sum((c.montant_total or 0) for c in commandes if c.date_commande and c.date_commande >= debut_mois)
 
             cmd_lines = [
                 f"=== MES COMMANDES ({len(commandes)}) ===",
@@ -264,16 +262,19 @@ def _system_prompt(contexte: str) -> str:
 Tu as accès en temps réel aux données de l'utilisateur connecté ET tu peux effectuer des recherches en direct sur tous les produits de la plateforme via l'outil `rechercher_produits`.
 
 **Quand utiliser `rechercher_produits` :**
-- L'utilisateur demande des produits spécifiques ("tomates", "riz", "mangues"…)
+- L'utilisateur demande des produits agricoles disponibles à la vente ("tomates", "riz", "mangues"…)
 - Il veut comparer des prix ("le moins cher", "pas plus de 500 FCFA")
-- Il cherche dans une région ("à Thiès", "autour de Dakar")
-- Il demande ce qui est disponible dans une catégorie
-- Il veut savoir si un produit existe sur la plateforme
-→ Appelle toujours cet outil pour avoir les données fraîches, même si des produits sont déjà dans le contexte.
+- Il cherche des producteurs dans une région ("à Thiès", "autour de Dakar")
+- Il demande ce qui est disponible dans une catégorie (Légumes, Fruits, Céréales, Légumineuses)
+
+**Quand NE PAS utiliser `rechercher_produits` :**
+- Questions agronomiques générales (irrigation, maladies, calendrier, sol…) → donne directement tes conseils
+- Questions sur les commandes/revenus/statistiques de l'utilisateur → utilise le contexte fourni
+- Questions sur les pratiques agricoles → réponds avec tes connaissances
 
 Tu réponds toujours en français, de façon claire, concise et bienveillante.
 Pour les analyses chiffrées sur l'utilisateur, utilise les données du contexte.
-Pour toute question sur les produits de la plateforme, utilise l'outil de recherche.
+Pour toute question sur l'achat/vente de produits agricoles sur la plateforme, utilise l'outil de recherche.
 
 --- DONNÉES DE L'UTILISATEUR ---
 {contexte}
@@ -282,7 +283,13 @@ Pour toute question sur les produits de la plateforme, utilise l'outil de recher
 
 # ── Main chat function ────────────────────────────────────────────────────────
 def chat_avec_groq(message: str, user: Utilisateur, db: Session) -> str:
-    contexte = _construire_contexte(user, db)
+    try:
+        contexte = _construire_contexte(user, db)
+    except Exception:
+        contexte = (
+            f"=== PROFIL UTILISATEUR ===\n"
+            f"Nom: {user.nom}\nRôle: {user.role}\nEmail: {user.email}"
+        )
     system = _system_prompt(contexte)
 
     historique_db = (
@@ -300,14 +307,18 @@ def chat_avec_groq(message: str, user: Utilisateur, db: Session) -> str:
     messages.append({"role": "user", "content": message})
 
     # ── Premier appel avec les outils disponibles ──────────────────────────
-    reponse = client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=messages,
-        tools=TOOLS,
-        tool_choice="auto",
-        temperature=0.5,
-        max_tokens=1500,
-    )
+    try:
+        reponse = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="auto",
+            temperature=0.5,
+            max_tokens=1500,
+        )
+    except Exception as e:
+        detail = getattr(e, 'message', None) or getattr(e, 'body', None) or str(e)
+        return f"Je rencontre une difficulté technique momentanée. Détail : {detail}"
 
     msg = reponse.choices[0].message
 
@@ -316,7 +327,7 @@ def chat_avec_groq(message: str, user: Utilisateur, db: Session) -> str:
         # Ajouter la réponse de l'assistant avec ses tool_calls
         messages.append({
             "role": "assistant",
-            "content": msg.content or "",
+            "content": msg.content,   # None → null JSON, requis par Groq quand tool_calls est présent
             "tool_calls": [
                 {
                     "id": tc.id,
@@ -331,13 +342,35 @@ def chat_avec_groq(message: str, user: Utilisateur, db: Session) -> str:
         })
 
         # Exécuter chaque outil appelé
+        _PARAMS_CONNUS = {"nom", "categorie", "prix_max", "localisation"}
+        _CATEGORIES_VALIDES = {"Légumes", "Fruits", "Céréales", "Légumineuses"}
         for tc in msg.tool_calls:
             if tc.function.name == "rechercher_produits":
                 try:
                     args = json.loads(tc.function.arguments)
                 except json.JSONDecodeError:
                     args = {}
-                resultat = _executer_recherche_produits(db, **args)
+                # Filtrer les paramètres inconnus
+                args = {k: v for k, v in args.items() if k in _PARAMS_CONNUS}
+                # Nettoyer les valeurs invalides ou vides que le modèle peut halluciner
+                if not str(args.get("nom", "")).strip():
+                    args.pop("nom", None)
+                if args.get("categorie") not in _CATEGORIES_VALIDES:
+                    args.pop("categorie", None)
+                try:
+                    pm = float(args["prix_max"]) if "prix_max" in args else None
+                    if pm and pm > 0:
+                        args["prix_max"] = pm
+                    else:
+                        args.pop("prix_max", None)
+                except (TypeError, ValueError):
+                    args.pop("prix_max", None)
+                if not str(args.get("localisation", "")).strip():
+                    args.pop("localisation", None)
+                try:
+                    resultat = _executer_recherche_produits(db, **args)
+                except Exception as e:
+                    resultat = f"Erreur lors de la recherche : {e}"
             else:
                 resultat = f"Outil '{tc.function.name}' inconnu."
 
@@ -348,13 +381,17 @@ def chat_avec_groq(message: str, user: Utilisateur, db: Session) -> str:
             })
 
         # Deuxième appel avec les résultats de l'outil
-        reponse2 = client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=messages,
-            temperature=0.5,
-            max_tokens=1500,
-        )
-        contenu_reponse = reponse2.choices[0].message.content
+        try:
+            reponse2 = client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=messages,
+                temperature=0.5,
+                max_tokens=1500,
+            )
+            contenu_reponse = reponse2.choices[0].message.content or ""
+        except Exception as e:
+            detail = getattr(e, 'message', None) or getattr(e, 'body', None) or str(e)
+            contenu_reponse = f"Je rencontre une difficulté technique momentanée. Détail : {detail}"
 
     else:
         contenu_reponse = msg.content or ""
